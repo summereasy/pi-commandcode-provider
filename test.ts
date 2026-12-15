@@ -20,7 +20,13 @@ import {
 	type Model,
 	type ThinkingLevel,
 } from "@earendil-works/pi-ai";
-import { commandCodeProvider, JEV_CLASSIFIER_MODELS, loadModels, resolveBuiltinModel } from "./index.ts";
+import {
+	commandCodeProvider,
+	JEV_CLASSIFIER_MODELS,
+	loadModels,
+	resolveBuiltinModel,
+	resolveFirstPartyBuiltinModel,
+} from "./index.ts";
 
 const DEFAULT_IDS = ["claude-sonnet-5", "gpt-5.6-luna", "deepseek/deepseek-v4.1-flash"];
 
@@ -53,6 +59,11 @@ async function testModelMappingAndBuiltinEnrichment(): Promise<void> {
 				id: "meta/muse-ember-1.1",
 				supported_endpoints: ["/chat/completions", "/responses"],
 			},
+			{
+				id: "google/gemini-4-carbon",
+				supported_endpoints: ["/chat/completions", "/responses"],
+				context_length: 1_000_000,
+			},
 			{ id: "vendor/new-model", supported_endpoints: ["/chat/completions", "/responses"] },
 			{
 				id: "vendor/capable-model",
@@ -67,7 +78,7 @@ async function testModelMappingAndBuiltinEnrichment(): Promise<void> {
 	const url = `data:application/json,${encodeURIComponent(JSON.stringify(fixture))}`;
 	const models = await loadModels(url);
 
-	assert.equal(models.length, 7);
+	assert.equal(models.length, 8);
 
 	const byId = new Map(models.map((m) => [m.id, m]));
 
@@ -76,22 +87,33 @@ async function testModelMappingAndBuiltinEnrichment(): Promise<void> {
 	assert.equal(byId.get("gpt-6.2-sol")?.api, "openai-responses");
 	assert.equal(byId.get("deepseek/deepseek-v4.1-flash")?.api, "openai-completions");
 	assert.equal(byId.get("meta/muse-ember-1.1")?.api, "openai-completions");
+	assert.equal(byId.get("google/gemini-4-carbon")?.api, "openai-completions");
 	assert.equal(byId.get("vendor/new-model")?.api, "openai-completions");
 
 	// Built-in catalog enrichment (thinkingLevelMap, maxTokens, vision)
 	const deepseek = byId.get("deepseek/deepseek-v4.1-flash")!;
 	assert.equal(deepseek.thinkingLevelMap?.off, "off", "openai-completions should map 'none' to 'off' for Command Code");
 	assert.ok(deepseek.thinkingLevelMap?.max, "deepseek-v4.1-flash should inherit max thinking level");
-	assert.ok(deepseek.maxTokens > 32_768, "deepseek-v4.1-flash should inherit built-in maxTokens");
+	// Regression: maxTokens must come from DeepSeek's first-party entry (384000, via the
+	// deepseek-v4.1-flash -> deepseek-flash alias), NOT OpenRouter's aggregator cap (943718),
+	// which Command Code rejects with HTTP 400 when pi sends it as max_tokens.
+	assert.equal(deepseek.maxTokens, 384_000, "deepseek-v4.1-flash maxTokens should be the first-party limit");
+	assert.equal(resolveFirstPartyBuiltinModel("deepseek/deepseek-v4.1-flash")?.provider, "deepseek");
+	assert.equal(resolveFirstPartyBuiltinModel("deepseek/deepseek-v4.1-flash")?.maxTokens, 384_000);
 
 	const deepseekFast = byId.get("deepseek/deepseek-v4.1-flash-fast")!;
 	assert.ok(deepseekFast.thinkingLevelMap?.max, "deepseek-v4.1-flash-fast should inherit base model thinkingLevelMap");
+	assert.equal(deepseekFast.maxTokens, 384_000, "deepseek-v4.1-flash-fast should inherit first-party maxTokens via alias");
 
 	const muse = byId.get("meta/muse-ember-1.1")!;
 	assert.equal(muse.thinkingLevelMap?.minimal, null, "openai-completions should drop unsupported 'minimal' level");
 	assert.equal(muse.thinkingLevelMap?.xhigh, "xhigh");
 	assert.equal(muse.thinkingLevelMap?.max, "max");
 	assert.equal(muse.thinkingLevelMap?.off, null);
+	assert.equal(muse.maxTokens, 524_288, "muse-ember-1.1 maxTokens should come from Meta's first-party entry");
+
+	const gemini = byId.get("google/gemini-4-carbon")!;
+	assert.equal(gemini.maxTokens, 32_768, "gemini-4-carbon maxTokens should be Google's first-party limit, not OpenRouter's 943718");
 
 	const claude = byId.get("claude-opus-5-5")!;
 	assert.equal(claude.thinkingLevelMap?.xhigh, "xhigh");
@@ -101,6 +123,12 @@ async function testModelMappingAndBuiltinEnrichment(): Promise<void> {
 	// Fallback behavior for unknown models
 	const unknown = byId.get("vendor/new-model")!;
 	assert.deepEqual(unknown.input, ["text"]);
+	assert.equal(unknown.maxTokens, 32_768, "unknown model should fall back to 32768 maxTokens");
+
+	// No model may advertise an output cap larger than its context window
+	for (const model of models) {
+		assert.ok(model.maxTokens <= model.contextWindow, `${model.id}: maxTokens ${model.maxTokens} > contextWindow ${model.contextWindow}`);
+	}
 	assert.deepEqual(unknown.compat, { supportsDeveloperRole: false, maxTokensField: "max_tokens" });
 
 	const capable = byId.get("vendor/capable-model")!;

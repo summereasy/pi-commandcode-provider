@@ -6,8 +6,12 @@
  *   `refreshModels` + `models-store.json`, with a lightweight TUI notice if
  *   background refresh fails while offline.
  * - Automatic metadata enrichment from pi's built-in model catalog
- *   (`thinkingLevelMap`, `maxTokens`, vision `input`, `reasoning`, `promptCache`)
+ *   (`thinkingLevelMap`, vision `input`, `reasoning`, `promptCache`)
  *   so models expose `xhigh`/`max` without manual `models.json` overrides.
+ *   `maxTokens`/`contextWindow` are only inherited from first-party provider
+ *   entries: aggregator entries (e.g. OpenRouter's ~90%-of-window output cap)
+ *   do not reflect the upstream model's real output limit, and Command Code's
+ *   gateway rejects requests above that limit with HTTP 400.
  * - OpenAI-compatible protocol preferred for multi-endpoint non-Claude models
  *   (`claude-*` -> `/messages`, `gpt-*` -> `/responses`, others -> `/chat/completions`).
  * - Built-in registration of Command Code's TypeSafe Jev decision models
@@ -137,6 +141,21 @@ const BUILTIN_PROVIDER_PRIORITY: readonly string[] = [
 	"huggingface",
 ];
 
+/**
+ * Providers that publish the models themselves (the first-party section of
+ * BUILTIN_PROVIDER_PRIORITY, plus official regional arms). Only entries from
+ * these providers may supply numeric limits (`maxTokens`, `contextWindow`):
+ * aggregators such as OpenRouter/OpenCode report route-level caps (e.g.
+ * 943718 = ~90% of a 1M window for deepseek-v4.1-flash), which the Command
+ * Code gateway rejects when pi sends them as `max_tokens`.
+ */
+const FIRST_PARTY_PROVIDERS = new Set<string>([
+	...BUILTIN_PROVIDER_PRIORITY.slice(0, 11),
+	"moonshotai-cn",
+	"minimax-cn",
+	"kimi-coding",
+]);
+
 interface BuiltinEntry {
 	hasThinkingLevelMap: number; // 0 = present (preferred), 1 = absent
 	providerRank: number;
@@ -163,6 +182,15 @@ function stripVariantSuffix(id: string): string {
 	return id
 		.replace(/:(free|batch|tee|exacto|extended|nitro|floor)$/u, "")
 		.replace(/-(fast|ultrafast|ultra-fast|highspeed|contributor|spot|preview|paid)$/u, "");
+}
+
+/**
+ * Strip a `-v<major>[.<minor>...]` version segment so Command Code ids alias
+ * to pi's first-party ids: `deepseek-v4.1-flash` -> `deepseek-flash`,
+ * `deepseek-v4-flash` -> `deepseek-flash`.
+ */
+function stripVersionSegment(id: string): string {
+	return id.replace(/-v\d+(?:\.\d+)*?(?=-|$)/u, "");
 }
 
 function isBetterEntry(candidate: BuiltinEntry, existing: BuiltinEntry | undefined): boolean {
@@ -206,27 +234,40 @@ function getBuiltinIndex(): BuiltinIndex {
 	return cachedBuiltinIndex;
 }
 
-/**
- * Find the best matching model in pi's built-in catalog for a Command Code model ID.
- * Entries with a `thinkingLevelMap` are always preferred over entries without one.
- */
-export function resolveBuiltinModel(id: string): Model<Api> | undefined {
+interface BuiltinCandidate {
+	tier: number;
+	entry: BuiltinEntry;
+}
+
+function collectBuiltinCandidates(id: string): BuiltinCandidate[] {
 	const index = getBuiltinIndex();
 	const exactKey = normalizeId(id);
 	const bareKey = normalizeId(stripVendorPrefix(id));
 	const exactBaseKey = stripVariantSuffix(exactKey);
 	const bareBaseKey = stripVariantSuffix(bareKey);
+	const exactAliasKey = stripVersionSegment(exactBaseKey);
+	const bareAliasKey = stripVersionSegment(bareBaseKey);
 
-	const tiers: readonly [number, BuiltinEntry | undefined][] = [
-		[0, index.exact.get(exactKey)],
-		[1, index.bare.get(bareKey)],
-		[2, exactBaseKey !== exactKey ? index.exact.get(exactBaseKey) : undefined],
-		[3, bareBaseKey !== bareKey ? index.bare.get(bareBaseKey) : undefined],
-	];
+	const candidates: BuiltinCandidate[] = [];
+	const push = (tier: number, entry: BuiltinEntry | undefined) => {
+		if (entry) candidates.push({ tier, entry });
+	};
+	push(0, index.exact.get(exactKey));
+	push(1, index.bare.get(bareKey));
+	if (exactBaseKey !== exactKey) push(2, index.exact.get(exactBaseKey));
+	if (bareBaseKey !== bareKey) push(3, index.bare.get(bareBaseKey));
+	if (exactAliasKey !== exactBaseKey) push(4, index.exact.get(exactAliasKey));
+	if (bareAliasKey !== bareBaseKey) push(5, index.bare.get(bareAliasKey));
+	return candidates;
+}
 
+/**
+ * Find the best matching model in pi's built-in catalog for a Command Code model ID.
+ * Entries with a `thinkingLevelMap` are always preferred over entries without one.
+ */
+export function resolveBuiltinModel(id: string): Model<Api> | undefined {
 	let best: { hasTlm: number; tier: number; rank: number; model: Model<Api> } | undefined;
-	for (const [tier, entry] of tiers) {
-		if (!entry) continue;
+	for (const { tier, entry } of collectBuiltinCandidates(id)) {
 		const candidate = {
 			hasTlm: entry.hasThinkingLevelMap,
 			tier,
@@ -239,6 +280,24 @@ export function resolveBuiltinModel(id: string): Model<Api> | undefined {
 			(candidate.hasTlm === best.hasTlm && candidate.tier < best.tier) ||
 			(candidate.hasTlm === best.hasTlm && candidate.tier === best.tier && candidate.rank < best.rank)
 		) {
+			best = candidate;
+		}
+	}
+	return best?.model;
+}
+
+/**
+ * Find the best first-party (model-owner) built-in entry for numeric limits.
+ * Aggregator entries are excluded because their `maxTokens` reflects the
+ * aggregator's routing cap, not the upstream model's output limit; pi would
+ * send that inflated value as `max_tokens` and Command Code would reject it.
+ */
+export function resolveFirstPartyBuiltinModel(id: string): Model<Api> | undefined {
+	let best: { tier: number; rank: number; model: Model<Api> } | undefined;
+	for (const { tier, entry } of collectBuiltinCandidates(id)) {
+		if (!FIRST_PARTY_PROVIDERS.has(entry.model.provider)) continue;
+		const candidate = { tier, rank: entry.providerRank, model: entry.model };
+		if (!best || candidate.rank < best.rank || (candidate.rank === best.rank && candidate.tier < best.tier)) {
 			best = candidate;
 		}
 	}
@@ -349,6 +408,16 @@ export function toModel(item: CommandCodeModelListItem): Model<Api> | undefined 
 				? ["text", "image"]
 				: ["text"];
 
+	// Numeric limits come from the first-party entry only (see
+	// resolveFirstPartyBuiltinModel); other metadata may come from any match.
+	const numericBuiltin = resolveFirstPartyBuiltinModel(item.id);
+	const contextWindow =
+		item.context_length || numericBuiltin?.contextWindow || builtin?.contextWindow || FALLBACK_CONTEXT_WINDOW;
+	const maxTokens = Math.min(
+		item.max_output_tokens || numericBuiltin?.maxTokens || FALLBACK_MAX_TOKENS,
+		contextWindow,
+	);
+
 	const model: Model<Api> = {
 		id: item.id,
 		name: item.name || item.id,
@@ -365,8 +434,8 @@ export function toModel(item: CommandCodeModelListItem): Model<Api> | undefined 
 					cacheWrite: item.pricing.cache_write ?? 0,
 				}
 			: NO_COST,
-		contextWindow: item.context_length || builtin?.contextWindow || FALLBACK_CONTEXT_WINDOW,
-		maxTokens: item.max_output_tokens || builtin?.maxTokens || FALLBACK_MAX_TOKENS,
+		contextWindow,
+		maxTokens,
 		...(builtin?.thinkingLevelMap
 			? { thinkingLevelMap: normalizeThinkingLevelMap(api, builtin.thinkingLevelMap) }
 			: {}),
