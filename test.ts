@@ -1,23 +1,28 @@
 /**
- * Deterministic model-mapping test and optional live check against the Command
- * Code API.
+ * Deterministic model-mapping, offline-cache, and classifier tests + optional
+ * live check against the Command Code API.
  *
- *   node test.ts                                      # mapping test
+ *   node test.ts                                      # unit tests
  *   node test.ts --live                               # list the live catalog
- *   CMD_API_KEY=... node test.ts --live               # one model per API
+ *   CMD_API_KEY=... node test.ts --live               # one model per API + Jev
  *   CMD_API_KEY=... node test.ts --live claude-sonnet-5
  *   CMD_API_KEY=... node test.ts --live --all
- *   CMD_API_KEY=... node test.ts --live --reasoning high claude-sonnet-5
- *
- * With no CMD_API_KEY set, it prints the routing table, which shows what the
- * live /models endpoint serves.
+ *   CMD_API_KEY=... node test.ts --live --reasoning high deepseek/deepseek-v4.1-flash
  */
 
 import assert from "node:assert/strict";
-import { createModels, type Api, type Model, type ThinkingLevel } from "@earendil-works/pi-ai";
-import { commandCodeProvider, loadModels } from "./index.ts";
+import {
+	createModels,
+	InMemoryCredentialStore,
+	InMemoryModelsStore,
+	type Api,
+	type ClassifierModel,
+	type Model,
+	type ThinkingLevel,
+} from "@earendil-works/pi-ai";
+import { commandCodeProvider, JEV_CLASSIFIER_MODELS, loadModels, resolveBuiltinModel } from "./index.ts";
 
-const DEFAULT_IDS = ["claude-sonnet-5", "gpt-5.6-luna", "moonshotai/Kimi-K3"];
+const DEFAULT_IDS = ["claude-sonnet-5", "gpt-5.6-luna", "deepseek/deepseek-v4.1-flash"];
 
 const WEATHER_TOOL = {
 	name: "get_weather",
@@ -30,11 +35,24 @@ const WEATHER_TOOL = {
 	},
 };
 
-async function testModelMapping(): Promise<void> {
+async function testModelMappingAndBuiltinEnrichment(): Promise<void> {
 	const fixture = {
 		data: [
-			{ id: "claude-opus-5", supported_endpoints: ["/messages"], context_length: 200_000 },
-			{ id: "gpt-test", supported_endpoints: ["/chat/completions", "/responses"] },
+			{ id: "claude-opus-5-5", supported_endpoints: ["/messages"], context_length: 1_000_000 },
+			{ id: "gpt-6.2-sol", supported_endpoints: ["/chat/completions", "/responses"] },
+			{
+				id: "deepseek/deepseek-v4.1-flash",
+				supported_endpoints: ["/chat/completions", "/responses", "/messages"],
+				context_length: 1_000_000,
+			},
+			{
+				id: "deepseek/deepseek-v4.1-flash-fast",
+				supported_endpoints: ["/chat/completions", "/responses"],
+			},
+			{
+				id: "meta/muse-ember-1.1",
+				supported_endpoints: ["/chat/completions", "/responses"],
+			},
 			{ id: "vendor/new-model", supported_endpoints: ["/chat/completions", "/responses"] },
 			{
 				id: "vendor/capable-model",
@@ -49,31 +67,105 @@ async function testModelMapping(): Promise<void> {
 	const url = `data:application/json,${encodeURIComponent(JSON.stringify(fixture))}`;
 	const models = await loadModels(url);
 
-	assert.equal(models.length, 4);
-	assert.deepEqual(
-		models.map(({ id, api, reasoning, input }) => ({ id, api, reasoning, input })),
-		[
-			{ id: "claude-opus-5", api: "anthropic-messages", reasoning: true, input: ["text", "image"] },
-			{ id: "gpt-test", api: "openai-responses", reasoning: true, input: ["text", "image"] },
-			{ id: "vendor/new-model", api: "openai-completions", reasoning: true, input: ["text"] },
+	assert.equal(models.length, 7);
+
+	const byId = new Map(models.map((m) => [m.id, m]));
+
+	// Protocol selection: Claude -> /messages, GPT -> /responses, others -> /chat/completions
+	assert.equal(byId.get("claude-opus-5-5")?.api, "anthropic-messages");
+	assert.equal(byId.get("gpt-6.2-sol")?.api, "openai-responses");
+	assert.equal(byId.get("deepseek/deepseek-v4.1-flash")?.api, "openai-completions");
+	assert.equal(byId.get("meta/muse-ember-1.1")?.api, "openai-completions");
+	assert.equal(byId.get("vendor/new-model")?.api, "openai-completions");
+
+	// Built-in catalog enrichment (thinkingLevelMap, maxTokens, vision)
+	const deepseek = byId.get("deepseek/deepseek-v4.1-flash")!;
+	assert.equal(deepseek.thinkingLevelMap?.off, "off", "openai-completions should map 'none' to 'off' for Command Code");
+	assert.ok(deepseek.thinkingLevelMap?.max, "deepseek-v4.1-flash should inherit max thinking level");
+	assert.ok(deepseek.maxTokens > 32_768, "deepseek-v4.1-flash should inherit built-in maxTokens");
+
+	const deepseekFast = byId.get("deepseek/deepseek-v4.1-flash-fast")!;
+	assert.ok(deepseekFast.thinkingLevelMap?.max, "deepseek-v4.1-flash-fast should inherit base model thinkingLevelMap");
+
+	const muse = byId.get("meta/muse-ember-1.1")!;
+	assert.equal(muse.thinkingLevelMap?.minimal, null, "openai-completions should drop unsupported 'minimal' level");
+	assert.equal(muse.thinkingLevelMap?.xhigh, "xhigh");
+	assert.equal(muse.thinkingLevelMap?.max, "max");
+	assert.equal(muse.thinkingLevelMap?.off, null);
+
+	const claude = byId.get("claude-opus-5-5")!;
+	assert.equal(claude.thinkingLevelMap?.xhigh, "xhigh");
+	assert.equal(claude.thinkingLevelMap?.max, "max");
+	assert.equal((claude.compat as Record<string, unknown> | undefined)?.forceAdaptiveThinking, true);
+
+	// Fallback behavior for unknown models
+	const unknown = byId.get("vendor/new-model")!;
+	assert.deepEqual(unknown.input, ["text"]);
+	assert.deepEqual(unknown.compat, { supportsDeveloperRole: false, maxTokensField: "max_tokens" });
+
+	const capable = byId.get("vendor/capable-model")!;
+	assert.equal(capable.maxTokens, 8_192);
+	assert.deepEqual(capable.input, ["text", "image"]);
+
+	// Sanity check resolveBuiltinModel helper directly
+	assert.ok(resolveBuiltinModel("xai/grok-4.7")?.thinkingLevelMap?.xhigh);
+}
+
+async function testOfflineCacheAndJevRegistration(): Promise<void> {
+	const fixture = {
+		data: [
 			{
-				id: "vendor/capable-model",
-				api: "openai-completions",
-				reasoning: true,
-				input: ["text", "image"],
+				id: "deepseek/deepseek-v4.1-flash",
+				supported_endpoints: ["/chat/completions", "/responses", "/messages"],
+				context_length: 1_000_000,
 			},
 		],
+	};
+	const goodUrl = `data:application/json,${encodeURIComponent(JSON.stringify(fixture))}`;
+	const badUrl = "http://127.0.0.1:1/unreachable-commandcode-models";
+
+	const store = new InMemoryModelsStore();
+	const credentials = new InMemoryCredentialStore();
+	await credentials.modify("command-code", async () => ({ type: "api_key", key: "test-key" }));
+
+	// 1. Online startup populates store
+	const onlineModels = createModels({ credentials, modelsStore: store });
+	onlineModels.setProvider(commandCodeProvider({ modelsUrl: goodUrl }));
+	await onlineModels.refresh({ allowNetwork: true });
+	assert.equal(onlineModels.getModels("command-code").length, 1);
+	assert.equal(onlineModels.getAllModels("command-code").filter((m) => m.type === "classifier").length, JEV_CLASSIFIER_MODELS.length);
+
+	// 2. Offline startup (allowNetwork: false) restores persisted catalog without network
+	const offlineModels = createModels({ credentials, modelsStore: store });
+	offlineModels.setProvider(commandCodeProvider({ modelsUrl: badUrl }));
+	await offlineModels.refresh({ allowNetwork: false });
+	assert.equal(offlineModels.getModels("command-code").length, 1);
+	assert.equal(offlineModels.getModels("command-code")[0]?.id, "deepseek/deepseek-v4.1-flash");
+
+	// 3. Failed network refresh keeps cached models and invokes onRefreshError
+	const errors: { reason: string; cached: number }[] = [];
+	const failingModels = createModels({ credentials, modelsStore: store });
+	failingModels.setProvider(
+		commandCodeProvider({
+			modelsUrl: badUrl,
+			onRefreshError: (reason, cached) => errors.push({ reason, cached }),
+		}),
 	);
-	assert.equal(models[0]?.contextWindow, 200_000);
-	assert.equal(models[3]?.maxTokens, 8_192);
-	assert.deepEqual(models[0]?.compat, { forceAdaptiveThinking: true });
-	assert.deepEqual(models[2]?.compat, { supportsDeveloperRole: false, maxTokensField: "max_tokens" });
+	await failingModels.refresh({ allowNetwork: true });
+	assert.equal(errors.length, 1);
+	assert.equal(errors[0]?.cached, 1);
+	assert.equal(failingModels.getModels("command-code").length, 1);
+	assert.equal(
+		failingModels.getModelOfType("classifier", "command-code", "typesafe/jev")?.api,
+		"typesafe-system-one",
+	);
 }
 
 async function main(): Promise<void> {
 	if (!process.argv.includes("--live")) {
-		await testModelMapping();
-		console.log("model mapping: ok");
+		await testModelMappingAndBuiltinEnrichment();
+		await testOfflineCacheAndJevRegistration();
+		console.log("all unit tests: ok");
 		return;
 	}
 
@@ -87,12 +179,12 @@ async function main(): Promise<void> {
 	);
 
 	const catalog = await loadModels();
-	console.log(`catalog: ${catalog.length} models (live)`);
+	console.log(`catalog: ${catalog.length} chat models + ${JEV_CLASSIFIER_MODELS.length} classifier models (live)`);
 	const byApi = new Map<Api, number>();
 	for (const model of catalog) byApi.set(model.api, (byApi.get(model.api) ?? 0) + 1);
 	for (const [api, count] of [...byApi].sort()) console.log(`  ${api}: ${count}`);
-	const priced = catalog.filter((model) => model.cost.input > 0).length;
-	console.log(`  priced by the API: ${priced}/${catalog.length}`);
+	const withTlm = catalog.filter((model) => model.thinkingLevelMap !== undefined).length;
+	console.log(`  with thinkingLevelMap: ${withTlm}/${catalog.length}`);
 
 	if (!apiKey) {
 		console.log("\nCMD_API_KEY is unset, skipping live completions.");
@@ -130,7 +222,39 @@ async function main(): Promise<void> {
 				`${result.errorMessage ? ` ${result.errorMessage.slice(0, 100)}` : ""}`,
 		);
 	}
-	console.log(`\n${targets.length} models | failed=${failed}`);
+
+	// Also verify Jev classifier live when no specific chat-only model list was requested
+	if (requested.length === 0) {
+		const jev = models.getModelOfType("classifier", "command-code", "typesafe/jev") as
+			| ClassifierModel<"typesafe-system-one">
+			| undefined;
+		if (!jev) throw new Error("typesafe/jev classifier not registered");
+		const jevResult = await models.classify(
+			jev,
+			{
+				state: { prompt: "Fix a typo in README.md" },
+				questions: {
+					complexity: {
+						type: "choice",
+						instructions: "Classify task complexity",
+						criteria: {
+							simple: "Trivial edit or typo fix",
+							complex: "Architectural refactor or deep debugging",
+						},
+					},
+				},
+			},
+			{ apiKey },
+		);
+		const ok = jevResult.stopReason === "stop";
+		if (!ok) failed++;
+		console.log(
+			`${(ok ? "ok" : "ERROR").padEnd(6)} ${jev.api.padEnd(19)} ${jev.id.padEnd(38)} ` +
+				`${ok ? JSON.stringify(jevResult.answers.complexity) : (jevResult.errorMessage ?? "")}`,
+		);
+	}
+
+	console.log(`\n${targets.length} chat models | failed=${failed}`);
 	if (failed > 0) process.exitCode = 1;
 }
 
